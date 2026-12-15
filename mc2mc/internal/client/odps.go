@@ -62,12 +62,13 @@ func (c *odpsClient) ExecSQL(ctx context.Context, query string, additionalHints 
 	// wait execution success
 	select {
 	case <-ctx.Done():
-		msg := "context canceled"
-		if err := context.Cause(ctx); err != nil {
-			msg = fmt.Sprintf("%s: %s", msg, err.Error())
+		cause := cancelCause(ctx)
+		c.logger.Info(fmt.Sprintf("context canceled: %s", cause))
+		err := errors.Wrapf(cause, "context canceled while waiting for task instance %s", taskIns.Id())
+		if termErr := c.terminate(taskIns); termErr != nil {
+			err = e.Join(err, termErr)
 		}
-		c.logger.Info(msg)
-		return errors.WithStack(c.terminate(taskIns))
+		return errors.WithStack(err)
 	case err := <-c.wait(taskIns):
 		if err != nil {
 			c.logger.Error(fmt.Sprintf("task instance %s failed: %s", taskIns.Id(), err))
@@ -174,7 +175,9 @@ func (c *odpsClient) generateLogView(taskIns *odps.Instance) (string, error) {
 
 // wait waits for the task instance to finish on a separate goroutine
 func (c *odpsClient) wait(taskIns *odps.Instance) <-chan error {
-	errChan := make(chan error)
+	// buffered so the goroutine never blocks on send if the caller
+	// has already returned via the ctx.Done() branch of the select
+	errChan := make(chan error, 1)
 	// wait for task instance to finish
 	c.logger.Info(fmt.Sprintf("waiting for task instance %s to finish...", taskIns.Id()))
 	go func(errChan chan<- error) {
@@ -280,6 +283,17 @@ func retry(l *slog.Logger, retryMax int, retryBackoffMs int64, f func() error) e
 	}
 
 	return err
+}
+
+// cancelCause returns the reason the given context was cancelled. It falls
+// back to ctx.Err() when no explicit cause was set. It returns nil only when
+// the context is not done yet.
+func cancelCause(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if cause == nil {
+		cause = ctx.Err() // context.Canceled or context.DeadlineExceeded
+	}
+	return cause
 }
 
 func getHintsString(hints map[string]string) string {
